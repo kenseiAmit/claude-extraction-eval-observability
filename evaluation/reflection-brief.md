@@ -1,4 +1,4 @@
-# Reflection Brief — Evaluation and Observability Capstone
+# Architectural Analysis — Extraction Evaluation & Calibrated Observability
 
 **Name:** Amit Kumar
 **Date:** 2026-10-01
@@ -24,7 +24,7 @@
 
 | Evidence | Value |
 |---|---|
-| Passing test count | **45 passed, 3 skipped** ([`01-policy-pipeline/tests.txt`](01-policy-pipeline/tests.txt)) — the 3 skipped are the `@pytest.mark.live` tests, which the course places outside the verify gate |
+| Passing test count | **45 passed, 3 skipped** ([`01-policy-pipeline/tests.txt`](01-policy-pipeline/tests.txt)) — the 3 skipped are the `@pytest.mark.live` tests, which are gated behind live API credentials outside the offline CI gate |
 | Routing output file | [`01-policy-pipeline/routing_decisions.json`](01-policy-pipeline/routing_decisions.json) (9 records) |
 | auto_approve / human_review / spot_check counts | **0 / 9 / 0** (plus 1 escalation that never reached routing) |
 
