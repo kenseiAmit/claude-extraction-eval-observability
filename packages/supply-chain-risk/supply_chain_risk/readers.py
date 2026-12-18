@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Protocol
 
 from .models import Claim, FailureContext, ReaderResult
+from .observability import traced_span
 
 AUDIT = "supplier_audit"
 LOGISTICS = "logistics"
@@ -30,32 +31,39 @@ NEWS = "industry_news"
 def read_audit(path: str | Path) -> ReaderResult:
     """Parse the structured supplier audit JSON into Claims."""
     path = Path(path)
-    if not path.exists():
-        return ReaderResult(
-            source=AUDIT,
-            ok=False,
-            error=FailureContext(
-                failure_type="file_not_found",
-                attempted=f"open {path}",
-                alternatives=["request the audit report from the supplier"],
-            ),
-        )
-    doc = json.loads(path.read_text())
-    report_date = date.fromisoformat(doc["report_date"])
-    claims = [
-        Claim(
-            claim=m["statement"],
-            evidence=f"{m['label']}: {m['value']} {m['unit']} ({doc['period']})",
-            source=AUDIT,
-            source_date=report_date,
-            confidence=0.9,
-            metric_id=m["metric_id"],
-            value=float(m["value"]),
-            unit=m["unit"],
-        )
-        for m in doc["metrics"]
-    ]
-    return ReaderResult(source=AUDIT, ok=True, claims=claims)
+    with traced_span(
+        "supply_chain.reader",
+        attributes={"supply_chain.source": AUDIT, "supply_chain.path": str(path)},
+    ) as span:
+        if not path.exists():
+            span.set_attribute("supply_chain.ok", False)
+            return ReaderResult(
+                source=AUDIT,
+                ok=False,
+                error=FailureContext(
+                    failure_type="file_not_found",
+                    attempted=f"open {path}",
+                    alternatives=["request the audit report from the supplier"],
+                ),
+            )
+        doc = json.loads(path.read_text())
+        report_date = date.fromisoformat(doc["report_date"])
+        claims = [
+            Claim(
+                claim=m["statement"],
+                evidence=f"{m['label']}: {m['value']} {m['unit']} ({doc['period']})",
+                source=AUDIT,
+                source_date=report_date,
+                confidence=0.9,
+                metric_id=m["metric_id"],
+                value=float(m["value"]),
+                unit=m["unit"],
+            )
+            for m in doc["metrics"]
+        ]
+        span.set_attribute("supply_chain.ok", True)
+        span.set_attribute("supply_chain.claims_count", len(claims))
+        return ReaderResult(source=AUDIT, ok=True, claims=claims)
 
 
 def _logistics_claims(rows: list[dict[str, str]]) -> list[Claim]:
@@ -110,75 +118,94 @@ def read_logistics(path: str | Path, *, fail_after: int | None = None) -> Reader
     results gathered before the failure — it does not raise.
     """
     path = Path(path)
-    if not path.exists():
-        return ReaderResult(
-            source=LOGISTICS,
-            ok=False,
-            error=FailureContext(
-                failure_type="file_not_found",
-                attempted=f"open {path}",
-                alternatives=["pull the shipment extract from the 3PL portal"],
-            ),
-        )
-    with path.open(newline="") as fh:
-        rows = list(csv.DictReader(fh))
-    if not rows:
-        return ReaderResult(source=LOGISTICS, ok=True, claims=[])
+    with traced_span(
+        "supply_chain.reader",
+        attributes={"supply_chain.source": LOGISTICS, "supply_chain.path": str(path)},
+    ) as span:
+        if not path.exists():
+            span.set_attribute("supply_chain.ok", False)
+            return ReaderResult(
+                source=LOGISTICS,
+                ok=False,
+                error=FailureContext(
+                    failure_type="file_not_found",
+                    attempted=f"open {path}",
+                    alternatives=["pull the shipment extract from the 3PL portal"],
+                ),
+            )
+        with path.open(newline="") as fh:
+            rows = list(csv.DictReader(fh))
+        if not rows:
+            span.set_attribute("supply_chain.ok", True)
+            span.set_attribute("supply_chain.claims_count", 0)
+            return ReaderResult(source=LOGISTICS, ok=True, claims=[])
 
-    if fail_after is not None and fail_after < len(rows):
-        partial = _logistics_claims(rows[:fail_after]) if fail_after > 0 else []
-        return ReaderResult(
-            source=LOGISTICS,
-            ok=False,
-            error=FailureContext(
-                failure_type="timeout",
-                attempted=f"read {len(rows)} shipment rows from {path}",
-                partial_results=partial,
-                alternatives=[
-                    "retry the 3PL extract",
-                    "proceed with available sources and annotate the gap",
-                ],
-            ),
-        )
-    return ReaderResult(source=LOGISTICS, ok=True, claims=_logistics_claims(rows))
+        if fail_after is not None and fail_after < len(rows):
+            partial = _logistics_claims(rows[:fail_after]) if fail_after > 0 else []
+            span.set_attribute("supply_chain.ok", False)
+            span.set_attribute("supply_chain.partial_claims_count", len(partial))
+            return ReaderResult(
+                source=LOGISTICS,
+                ok=False,
+                error=FailureContext(
+                    failure_type="timeout",
+                    attempted=f"read {len(rows)} shipment rows from {path}",
+                    partial_results=partial,
+                    alternatives=[
+                        "retry the 3PL extract",
+                        "proceed with available sources and annotate the gap",
+                    ],
+                ),
+            )
+        claims = _logistics_claims(rows)
+        span.set_attribute("supply_chain.ok", True)
+        span.set_attribute("supply_chain.claims_count", len(claims))
+        return ReaderResult(source=LOGISTICS, ok=True, claims=claims)
 
 
 def read_quality(path: str | Path) -> ReaderResult:
     """Read internal quality records from SQLite."""
     path = Path(path)
-    if not path.exists():
-        return ReaderResult(
-            source=QUALITY,
-            ok=False,
-            error=FailureContext(
-                failure_type="file_not_found",
-                attempted=f"open {path}",
-                alternatives=["query the incoming-inspection database directly"],
-            ),
-        )
-    conn = sqlite3.connect(path)
-    try:
-        conn.row_factory = sqlite3.Row
-        rows = conn.execute(
-            "SELECT metric_id, label, value, unit, recorded_date, statement "
-            "FROM quality_metrics"
-        ).fetchall()
-    finally:
-        conn.close()
-    claims = [
-        Claim(
-            claim=r["statement"],
-            evidence=f"{r['label']}: {r['value']} {r['unit']}",
-            source=QUALITY,
-            source_date=date.fromisoformat(r["recorded_date"]),
-            confidence=0.88,
-            metric_id=r["metric_id"],
-            value=float(r["value"]),
-            unit=r["unit"],
-        )
-        for r in rows
-    ]
-    return ReaderResult(source=QUALITY, ok=True, claims=claims)
+    with traced_span(
+        "supply_chain.reader",
+        attributes={"supply_chain.source": QUALITY, "supply_chain.path": str(path)},
+    ) as span:
+        if not path.exists():
+            span.set_attribute("supply_chain.ok", False)
+            return ReaderResult(
+                source=QUALITY,
+                ok=False,
+                error=FailureContext(
+                    failure_type="file_not_found",
+                    attempted=f"open {path}",
+                    alternatives=["query the incoming-inspection database directly"],
+                ),
+            )
+        conn = sqlite3.connect(path)
+        try:
+            conn.row_factory = sqlite3.Row
+            rows = conn.execute(
+                "SELECT metric_id, label, value, unit, recorded_date, statement "
+                "FROM quality_metrics"
+            ).fetchall()
+        finally:
+            conn.close()
+        claims = [
+            Claim(
+                claim=r["statement"],
+                evidence=f"{r['label']}: {r['value']} {r['unit']}",
+                source=QUALITY,
+                source_date=date.fromisoformat(r["recorded_date"]),
+                confidence=0.88,
+                metric_id=r["metric_id"],
+                value=float(r["value"]),
+                unit=r["unit"],
+            )
+            for r in rows
+        ]
+        span.set_attribute("supply_chain.ok", True)
+        span.set_attribute("supply_chain.claims_count", len(claims))
+        return ReaderResult(source=QUALITY, ok=True, claims=claims)
 
 
 class NewsExtractor(Protocol):
@@ -202,28 +229,35 @@ def read_news(path: str | Path, extractor: NewsExtractor) -> ReaderResult:
     the reader does not pick one heuristically.
     """
     path = Path(path)
-    if not path.exists():
-        return ReaderResult(
-            source=NEWS,
-            ok=False,
-            error=FailureContext(
-                failure_type="file_not_found",
-                attempted=f"open {path}",
-                alternatives=["re-fetch the article from the news source"],
-            ),
-        )
-    raw = extractor.extract(path.read_text())
-    claims = [
-        Claim(
-            claim=str(d["claim"]),
-            evidence=str(d["evidence"]),
-            source=NEWS,
-            source_date=date.fromisoformat(str(d["source_date"])),
-            confidence=float(d["confidence"]),  # type: ignore[arg-type]
-            metric_id=str(d["metric_id"]),
-            needs_identifier=bool(d.get("needs_identifier", False)),
-            candidates=tuple(d.get("candidates", []) or ()),  # type: ignore[arg-type]
-        )
-        for d in raw
-    ]
-    return ReaderResult(source=NEWS, ok=True, claims=claims)
+    with traced_span(
+        "supply_chain.reader",
+        attributes={"supply_chain.source": NEWS, "supply_chain.path": str(path)},
+    ) as span:
+        if not path.exists():
+            span.set_attribute("supply_chain.ok", False)
+            return ReaderResult(
+                source=NEWS,
+                ok=False,
+                error=FailureContext(
+                    failure_type="file_not_found",
+                    attempted=f"open {path}",
+                    alternatives=["re-fetch the article from the news source"],
+                ),
+            )
+        raw = extractor.extract(path.read_text())
+        claims = [
+            Claim(
+                claim=str(d["claim"]),
+                evidence=str(d["evidence"]),
+                source=NEWS,
+                source_date=date.fromisoformat(str(d["source_date"])),
+                confidence=float(d["confidence"]),  # type: ignore[arg-type]
+                metric_id=str(d["metric_id"]),
+                needs_identifier=bool(d.get("needs_identifier", False)),
+                candidates=tuple(d.get("candidates", []) or ()),  # type: ignore[arg-type]
+            )
+            for d in raw
+        ]
+        span.set_attribute("supply_chain.ok", True)
+        span.set_attribute("supply_chain.claims_count", len(claims))
+        return ReaderResult(source=NEWS, ok=True, claims=claims)

@@ -19,6 +19,7 @@ from mortgage_extractor.models import (
     MortgageExtraction,
     ValidationReport,
 )
+from mortgage_extractor.observability import traced_span
 
 
 def validate(
@@ -33,24 +34,31 @@ def validate(
     ``Income.stated_monthly_total``. Additional checks would be added the same
     way (compute, compare against stated, emit a :class:`Discrepancy` on mismatch).
     """
-    discrepancies: list[Discrepancy] = []
+    with traced_span(
+        "mortgage.validate",
+        attributes={"mortgage.tolerance_usd": tolerance},
+    ) as span:
+        discrepancies: list[Discrepancy] = []
 
-    if extraction.income is not None:
-        calculated = extraction.income.calculated_monthly_total
-        stated = extraction.income.stated_monthly_total
-        if calculated is not None and stated is not None:
-            delta = round(calculated - stated, 2)
-            if abs(delta) > tolerance:
-                discrepancies.append(
-                    Discrepancy(
-                        field="total_monthly_income",
-                        calculated=round(calculated, 2),
-                        stated=round(stated, 2),
-                        delta=delta,
+        if extraction.income is not None:
+            calculated = extraction.income.calculated_monthly_total
+            stated = extraction.income.stated_monthly_total
+            if calculated is not None and stated is not None:
+                delta = round(calculated - stated, 2)
+                if abs(delta) > tolerance:
+                    discrepancies.append(
+                        Discrepancy(
+                            field="total_monthly_income",
+                            calculated=round(calculated, 2),
+                            stated=round(stated, 2),
+                            delta=delta,
+                        )
                     )
-                )
 
-    return ValidationReport(
-        consistent=not discrepancies,
-        discrepancies=discrepancies,
-    )
+        report = ValidationReport(
+            consistent=not discrepancies,
+            discrepancies=discrepancies,
+        )
+        span.set_attribute("mortgage.consistent", report.consistent)
+        span.set_attribute("mortgage.discrepancy_count", len(discrepancies))
+        return report

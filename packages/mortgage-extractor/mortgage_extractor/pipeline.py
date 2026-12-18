@@ -30,6 +30,7 @@ from mortgage_extractor.models import (
     DocumentType,
     MortgageExtraction,
 )
+from mortgage_extractor.observability import traced_span
 from mortgage_extractor.tools import (
     ToolDefinition,
     classify_document,
@@ -61,72 +62,90 @@ class Pipeline:
         return self.extract(document_text, classification.document_type)
 
     def classify_document(self, document_text: str) -> Classification:
-        classifier = classify_document()
-        response = self.client.call(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            system=prompts.classifier_system_prompt(),
-            tools=[classifier],
-            tool_choice={"type": "tool", "name": classifier["name"]},
-            messages=[{"role": "user", "content": document_text}],
-        )
-        block = _single_tool_use_block(response, expected_name=classifier["name"])
-        log.info(
-            "classify: model=%s in=%d out=%d type=%s",
-            self.model,
-            response.usage.input_tokens,
-            response.usage.output_tokens,
-            block.input.get("document_type") if isinstance(block.input, dict) else "?",
-        )
-        return Classification.model_validate(block.input)
+        with traced_span(
+            "mortgage.classify",
+            attributes={"mortgage.model": self.model},
+        ) as span:
+            classifier = classify_document()
+            response = self.client.call(
+                model=self.model,
+                max_tokens=self.max_tokens,
+                system=prompts.classifier_system_prompt(),
+                tools=[classifier],
+                tool_choice={"type": "tool", "name": classifier["name"]},
+                messages=[{"role": "user", "content": document_text}],
+            )
+            block = _single_tool_use_block(response, expected_name=classifier["name"])
+            log.info(
+                "classify: model=%s in=%d out=%d type=%s",
+                self.model,
+                response.usage.input_tokens,
+                response.usage.output_tokens,
+                block.input.get("document_type") if isinstance(block.input, dict) else "?",
+            )
+            result = Classification.model_validate(block.input)
+            span.set_attribute("mortgage.doc_type", result.document_type.value)
+            span.set_attribute("mortgage.input_tokens", response.usage.input_tokens)
+            span.set_attribute("mortgage.output_tokens", response.usage.output_tokens)
+            return result
 
     def extract(
         self,
         document_text: str,
         doc_type: DocumentType,
     ) -> MortgageExtraction:
-        if doc_type is DocumentType.OTHER:
-            raise UnsupportedDocumentTypeError(
-                "extract() called with DocumentType.OTHER; classifier should "
-                "have short-circuited earlier."
+        with traced_span(
+            "mortgage.extract",
+            attributes={
+                "mortgage.model": self.model,
+                "mortgage.doc_type": doc_type.value,
+            },
+        ) as span:
+            if doc_type is DocumentType.OTHER:
+                raise UnsupportedDocumentTypeError(
+                    "extract() called with DocumentType.OTHER; classifier should "
+                    "have short-circuited earlier."
+                )
+
+            tools: list[ToolDefinition] = [
+                doc_type_extractor(doc_type),
+                flag_for_review(),
+            ]
+            response = self.client.call(
+                model=self.model,
+                max_tokens=self.max_tokens,
+                system=prompts.extractor_system_prompt(doc_type),
+                tools=tools,
+                tool_choice={"type": "any"},
+                messages=[{"role": "user", "content": document_text}],
             )
 
-        tools: list[ToolDefinition] = [
-            doc_type_extractor(doc_type),
-            flag_for_review(),
-        ]
-        response = self.client.call(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            system=prompts.extractor_system_prompt(doc_type),
-            tools=tools,
-            tool_choice={"type": "any"},
-            messages=[{"role": "user", "content": document_text}],
-        )
-
-        block = _single_tool_use_block(response)
-        log.info(
-            "extract: model=%s in=%d out=%d tool=%s",
-            self.model,
-            response.usage.input_tokens,
-            response.usage.output_tokens,
-            block.name,
-        )
-
-        if block.name == "flag_for_review":
-            reason = ""
-            if isinstance(block.input, dict):
-                reason = str(block.input.get("reason", ""))
-            raise FlaggedForReviewError(reason)
-
-        expected_extractor = doc_type_extractor(doc_type)["name"]
-        if block.name != expected_extractor:
-            raise ExtractionError(
-                f"Unexpected tool call: {block.name!r} (expected "
-                f"{expected_extractor!r} or 'flag_for_review')"
+            block = _single_tool_use_block(response)
+            log.info(
+                "extract: model=%s in=%d out=%d tool=%s",
+                self.model,
+                response.usage.input_tokens,
+                response.usage.output_tokens,
+                block.name,
             )
+            span.set_attribute("mortgage.tool_name", block.name)
+            span.set_attribute("mortgage.input_tokens", response.usage.input_tokens)
+            span.set_attribute("mortgage.output_tokens", response.usage.output_tokens)
 
-        return MortgageExtraction.model_validate(block.input)
+            if block.name == "flag_for_review":
+                reason = ""
+                if isinstance(block.input, dict):
+                    reason = str(block.input.get("reason", ""))
+                raise FlaggedForReviewError(reason)
+
+            expected_extractor = doc_type_extractor(doc_type)["name"]
+            if block.name != expected_extractor:
+                raise ExtractionError(
+                    f"Unexpected tool call: {block.name!r} (expected "
+                    f"{expected_extractor!r} or 'flag_for_review')"
+                )
+
+            return MortgageExtraction.model_validate(block.input)
 
 
 def _single_tool_use_block(

@@ -9,6 +9,8 @@ description = "Insurance policy renewal extraction pipeline with retry, batch, i
 requires-python = ">=3.11"
 dependencies = [
   "anthropic>=0.40",
+  "opentelemetry-api>=1.25",
+  "opentelemetry-sdk>=1.25",
 ]
 
 [project.optional-dependencies]

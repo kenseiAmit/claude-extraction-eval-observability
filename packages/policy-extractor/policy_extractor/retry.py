@@ -10,6 +10,7 @@ from policy_extractor.extractor import (
     build_extraction_messages,
     parse_tool_use,
 )
+from policy_extractor.observability import traced_span
 from policy_extractor.records import (
     Endorsement,
     ExtractionOutcome,
@@ -43,70 +44,84 @@ def extract_with_retry(
     prior_attempts: list[dict[str, Any]] = []
     history: list[ValidationError] = []
 
-    for attempt_index in range(max_retries + 1):
-        messages, system = build_extraction_messages(document_text, prior_attempts)
-        response = client.create(
-            model=model,
-            max_tokens=max_tokens,
-            system=system,
-            messages=messages,
-            tools=[EXTRACT_POLICY_TOOL],
-            tool_choice={"type": "tool", "name": "extract_policy"},
-        )
-        extraction = parse_tool_use(response)
+    with traced_span(
+        "policy.extract_with_retry",
+        attributes={
+            "policy.id": policy_id,
+            "policy.model": model,
+            "policy.max_retries": max_retries,
+        },
+    ) as span:
+        for attempt_index in range(max_retries + 1):
+            messages, system = build_extraction_messages(document_text, prior_attempts)
+            response = client.create(
+                model=model,
+                max_tokens=max_tokens,
+                system=system,
+                messages=messages,
+                tools=[EXTRACT_POLICY_TOOL],
+                tool_choice={"type": "tool", "name": "extract_policy"},
+            )
+            extraction = parse_tool_use(response)
 
-        error = validate_extraction(extraction)
-        if error is None:
-            return build_extraction(
-                policy_id=policy_id,
-                extraction=extraction,
-                attempt_index=attempt_index,
-                history=history,
+            error = validate_extraction(extraction)
+            if error is None:
+                span.set_attribute("policy.outcome", "success")
+                span.set_attribute("policy.retry_count", attempt_index)
+                return build_extraction(
+                    policy_id=policy_id,
+                    extraction=extraction,
+                    attempt_index=attempt_index,
+                    history=history,
+                )
+
+            history.append(error)
+            logger.info(
+                "validation_failed",
+                extra={
+                    "policy_id": policy_id,
+                    "attempt": attempt_index,
+                    "category": error.category,
+                    "detected_pattern": error.detected_pattern,
+                    "field": error.field,
+                },
             )
 
-        history.append(error)
-        logger.info(
-            "validation_failed",
-            extra={
-                "policy_id": policy_id,
-                "attempt": attempt_index,
-                "category": error.category,
-                "detected_pattern": error.detected_pattern,
-                "field": error.field,
-            },
-        )
+            if error.category == "missing_source":
+                span.set_attribute("policy.outcome", "escalated_missing_source")
+                span.set_attribute("policy.retry_count", attempt_index)
+                return RetryFutileEscalation(
+                    policy_id=policy_id,
+                    field=error.field,
+                    category="missing_source",
+                    detected_pattern=error.detected_pattern,
+                    reason=error.message,
+                )
 
-        if error.category == "missing_source":
-            return RetryFutileEscalation(
-                policy_id=policy_id,
-                field=error.field,
-                category="missing_source",
-                detected_pattern=error.detected_pattern,
-                reason=error.message,
+            prior_attempts.append(
+                {
+                    "extraction": extraction,
+                    "error_field": error.field,
+                    "error_category": error.category,
+                    "error_pattern": error.detected_pattern,
+                    "error_message": error.message,
+                }
             )
 
-        prior_attempts.append(
-            {
-                "extraction": extraction,
-                "error_field": error.field,
-                "error_category": error.category,
-                "error_pattern": error.detected_pattern,
-                "error_message": error.message,
-            }
+        # All retries exhausted on format/consistency failures — escalate as well.
+        last_error = history[-1]
+        span.set_attribute("policy.outcome", "retries_exhausted")
+        span.set_attribute("policy.retry_count", len(history))
+        return RetryFutileEscalation(
+            policy_id=policy_id,
+            field=last_error.field,
+            category="missing_source",
+            detected_pattern=f"retries_exhausted__{last_error.detected_pattern}",
+            reason=(
+                f"Validator rejected the extraction {len(history)} times in a row. Last "
+                f"failure: {last_error.message}"
+            ),
         )
-
-    # All retries exhausted on format/consistency failures — escalate as well.
-    last_error = history[-1]
-    return RetryFutileEscalation(
-        policy_id=policy_id,
-        field=last_error.field,
-        category="missing_source",
-        detected_pattern=f"retries_exhausted__{last_error.detected_pattern}",
-        reason=(
-            f"Validator rejected the extraction {len(history)} times in a row. Last "
-            f"failure: {last_error.message}"
-        ),
-    )
 
 
 def build_extraction(

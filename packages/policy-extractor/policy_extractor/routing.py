@@ -15,6 +15,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal
 
+from policy_extractor.observability import traced_span
 from policy_extractor.records import PolicyExtraction
 from policy_extractor.reviewer import IntegrationFinding, ReviewResult
 
@@ -46,41 +47,54 @@ def route_extraction(
 
     spot_check is assigned later by apply_stratified_spot_check over a batch.
     """
-    fields_below = sorted(
-        f for f, c in extraction.confidence.items() if c < threshold
-    )
-    disagreements = sorted(
-        f for f, a in review.agreements.items() if a.agreement == "disagree"
-    )
-    integration_failures = sorted(
-        f.check_name for f in integration_findings if f.status == "fail"
-    )
+    with traced_span(
+        "policy.route_hitl",
+        attributes={
+            "policy.id": extraction.policy_id,
+            "policy.type": extraction.policy_type,
+            "policy.threshold": threshold,
+        },
+    ) as span:
+        fields_below = sorted(
+            f for f, c in extraction.confidence.items() if c < threshold
+        )
+        disagreements = sorted(
+            f for f, a in review.agreements.items() if a.agreement == "disagree"
+        )
+        integration_failures = sorted(
+            f.check_name for f in integration_findings if f.status == "fail"
+        )
 
-    # Any one of the three independent signals is sufficient to escalate.
-    if fields_below or disagreements or integration_failures:
-        reasons: list[str] = []
-        if fields_below:
-            reasons.append(f"fields_below_threshold={fields_below}")
-        if disagreements:
-            reasons.append(f"reviewer_disagreement={disagreements}")
-        if integration_failures:
-            reasons.append(f"integration_failure={integration_failures}")
-        reason = "; ".join(reasons)
-        decision: Decision = "human_review"
-    else:
-        decision = "auto_approve"
-        reason = "all confidence at/above threshold, reviewer agrees, integration clean"
+        # Any one of the three independent signals is sufficient to escalate.
+        if fields_below or disagreements or integration_failures:
+            reasons: list[str] = []
+            if fields_below:
+                reasons.append(f"fields_below_threshold={fields_below}")
+            if disagreements:
+                reasons.append(f"reviewer_disagreement={disagreements}")
+            if integration_failures:
+                reasons.append(f"integration_failure={integration_failures}")
+            reason = "; ".join(reasons)
+            decision: Decision = "human_review"
+        else:
+            decision = "auto_approve"
+            reason = "all confidence at/above threshold, reviewer agrees, integration clean"
 
-    return RoutingDecision(
-        policy_id=extraction.policy_id,
-        policy_type=extraction.policy_type,
-        decision=decision,
-        reason=reason,
-        fields_below_threshold=fields_below,
-        reviewer_disagreements=disagreements,
-        integration_failures=integration_failures,
-        confidence_summary=dict(extraction.confidence),
-    )
+        span.set_attribute("policy.decision", decision)
+        span.set_attribute("policy.fields_below_count", len(fields_below))
+        span.set_attribute("policy.disagreements_count", len(disagreements))
+        span.set_attribute("policy.integration_failures_count", len(integration_failures))
+
+        return RoutingDecision(
+            policy_id=extraction.policy_id,
+            policy_type=extraction.policy_type,
+            decision=decision,
+            reason=reason,
+            fields_below_threshold=fields_below,
+            reviewer_disagreements=disagreements,
+            integration_failures=integration_failures,
+            confidence_summary=dict(extraction.confidence),
+        )
 
 
 def apply_stratified_spot_check(

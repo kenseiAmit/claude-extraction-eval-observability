@@ -17,6 +17,7 @@ from typing import Any, Literal
 from anthropic.types import ToolUseBlock
 
 from policy_extractor.client import MessageClient
+from policy_extractor.observability import traced_span
 from policy_extractor.records import Endorsement, PolicyExtraction
 
 DEFAULT_EXTRACTOR_MODEL = "claude-haiku-4-5"
@@ -125,30 +126,37 @@ def independent_review(
     max_tokens: int = 2048,
 ) -> ReviewResult:
     """Run the reviewer and parse its per-field judgement."""
-    messages, system = build_review_messages(
-        source_document=source_document,
-        extracted_record=extracted_record,
-    )
-    response = client.create(
-        model=model,
-        max_tokens=max_tokens,
-        system=system,
-        messages=messages,
-        tools=[REVIEW_TOOL],
-        tool_choice={"type": "tool", "name": "review_extraction"},
-    )
-    field_reviews = _parse_field_reviews(response)
-    return ReviewResult(
-        agreements={
-            fr["field"]: FieldAgreement(
-                field=fr["field"],
-                agreement=fr["agreement"],
-                reason=fr.get("reason"),
-                review_confidence=float(fr["review_confidence"]),
-            )
-            for fr in field_reviews
-        }
-    )
+    with traced_span(
+        "policy.blind_review",
+        attributes={"policy.reviewer_model": model},
+    ) as span:
+        messages, system = build_review_messages(
+            source_document=source_document,
+            extracted_record=extracted_record,
+        )
+        response = client.create(
+            model=model,
+            max_tokens=max_tokens,
+            system=system,
+            messages=messages,
+            tools=[REVIEW_TOOL],
+            tool_choice={"type": "tool", "name": "review_extraction"},
+        )
+        field_reviews = _parse_field_reviews(response)
+        result = ReviewResult(
+            agreements={
+                fr["field"]: FieldAgreement(
+                    field=fr["field"],
+                    agreement=fr["agreement"],
+                    reason=fr.get("reason"),
+                    review_confidence=float(fr["review_confidence"]),
+                )
+                for fr in field_reviews
+            }
+        )
+        span.set_attribute("policy.review_fields_count", len(result.agreements))
+        span.set_attribute("policy.has_disagreement", has_disagreement(result))
+        return result
 
 
 def _parse_field_reviews(message: Any) -> list[dict[str, Any]]:
