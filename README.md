@@ -5,7 +5,7 @@
     <a href="https://github.com/kenseiAmit/claude-extraction-eval-observability/actions/workflows/ci.yml"><img src="https://github.com/kenseiAmit/claude-extraction-eval-observability/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
     <img src="https://img.shields.io/badge/Python-3.12-3776AB?style=flat-square&amp;logo=python&amp;logoColor=white" alt="Python" />
     <img src="https://img.shields.io/badge/Anthropic-Claude%20Haiku%204.5-2563EB?style=flat-square" alt="Claude" />
-    <img src="https://img.shields.io/badge/Pytest-104%20Passed%20%280%20Mypy%2FRuff%20Errors%29-16A34A?style=flat-square&amp;logo=pytest&amp;logoColor=white" alt="Pytest" />
+    <img src="https://img.shields.io/badge/Pytest-114%2B%20Passed%20%280%20Mypy%2FRuff%20Errors%29-16A34A?style=flat-square&amp;logo=pytest&amp;logoColor=white" alt="Pytest" />
     <img src="https://img.shields.io/badge/Eval-Sliced%20Brier%20%2B%20Perturbation%20Testing-0D9488?style=flat-square" alt="Calibration" />
     <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569?style=flat-square" alt="License" /></a>
   </p>
@@ -16,13 +16,15 @@
 
 ![Claude Extraction Eval, Sliced Calibration & Harness Blueprint](docs/images/architecture_blueprint.png)
 
-Production evaluation, confidence calibration, and observability monorepo for **Anthropic Claude** structured extraction and multi-source synthesis pipelines—verified across **`104` `pytest` tests** and controlled fault-injection experiments.
+Production evaluation, confidence calibration, and observability monorepo for **Anthropic Claude** structured extraction and multi-source synthesis pipelines—verified across **`114+` `pytest` tests** and controlled fault-injection experiments.
 
 ![Brier Calibration & Perturbation Telemetry](docs/images/brier_calibration_and_perturbation.png)
 
 ---
 
 ## 1. Three-Package Architecture & Empirical Highlights
+
+> **v1.1.0 Update:** Added **OpenTelemetry (`observability.py`)** span tracing across all three packages and an executable **`context_compactor.py`** engine in `policy-extractor`.
 
 | Package | Tests | Reliability Pattern | Verified Perturbation / Calibration Result |
 | :--- | :---: | :--- | :--- |

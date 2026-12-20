@@ -8,7 +8,7 @@ on:
 
 jobs:
   test-monorepo:
-    name: 3-Package Pytest Suite (104 Offline Tests)
+    name: 3-Package Pytest Suite (Offline Monorepo & OTel Tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
